@@ -1,0 +1,127 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 0.2.0; defaults to VERSION file)"
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  release-macos-arm64:
+    name: Build, Sign & Publish macOS ARM64 Release
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Select latest Xcode / Swift 6.2+
+        run: |
+          LATEST_XCODE="$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$LATEST_XCODE" ]; then
+            sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          fi
+          swift --version
+
+      - name: Install Rust toolchain (aarch64-apple-darwin)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            VER="${{ inputs.version }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF#refs/tags/v}"
+          else
+            VER="$(tr -d '[:space:]' < VERSION)"
+          fi
+          VER="${VER#v}"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VER" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.event_name }}" = "push" ]; then
+            ASSET_COUNT="$(gh release view "v$VER" --repo "${{ github.repository }}" --json assets --jq '.assets | length' 2>/dev/null || echo 0)"
+            if [ "${ASSET_COUNT:-0}" -ge 3 ]; then
+              echo "skip_publish=true" >> "$GITHUB_OUTPUT"
+              echo "Release v$VER already published with $ASSET_COUNT assets; skipping duplicate publish."
+            else
+              echo "skip_publish=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "skip_publish=false" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Import Developer ID certificate (if configured)
+        if: ${{ steps.meta.outputs.skip_publish != 'true' && secrets.MACOS_CERTIFICATE_P12 != '' && secrets.MACOS_CERTIFICATE_PASSWORD != '' }}
+        env:
+          P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.MACOS_KEYCHAIN_PASSWORD || 'ci-temp-keychain' }}
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/langdi-signing.keychain-db"
+          P12_PATH="$RUNNER_TEMP/cert.p12"
+          printf '%s' "$P12_BASE64" | base64 --decode > "$P12_PATH"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$P12_PATH" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          rm -f "$P12_PATH"
+
+      - name: Build portable libtinyasr.a (apple-m1)
+        if: ${{ steps.meta.outputs.skip_publish != 'true' }}
+        run: ./scripts/build_tinyasr.sh
+
+      - name: Download & verify core helper models
+        if: ${{ steps.meta.outputs.skip_publish != 'true' }}
+        run: ./scripts/download_models.sh --helpers-only
+
+      - name: Run unit tests
+        if: ${{ steps.meta.outputs.skip_publish != 'true' }}
+        run: swift test
+
+      - name: Package & sign release artifacts (.app.zip, .dmg, checksums.txt)
+        if: ${{ steps.meta.outputs.skip_publish != 'true' }}
+        env:
+          LANGDI_VERSION: ${{ steps.meta.outputs.version }}
+          LANGDI_GITHUB_REPO: ${{ github.repository }}
+          CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY || '-' }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: ./scripts/release.sh
+
+      - name: Publish GitHub Release
+        if: ${{ steps.meta.outputs.skip_publish != 'true' && startsWith(github.ref, 'refs/tags/v') }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Langdi ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          body: |
+            ### Downloads (macOS 15.0+ · Apple Silicon M1/M2/M3/M4+)
+            - **`Langdi-${{ steps.meta.outputs.version }}-arm64.dmg`** — Drag-to-install disk image
+            - **`Langdi-${{ steps.meta.outputs.version }}-arm64.app.zip`** — Standalone app archive (used by Langdi's in-app Auto-Updater)
+            - **`checksums.txt`** — SHA-256 verification checksums
+
+            ### License & Corresponding Source
+            Langdi is distributed under **GNU GPL v3.0 or later** (with Section 7 app-store exception). Complete Corresponding Source is available at https://github.com/${{ github.repository }} (tag `${{ steps.meta.outputs.tag }}`) and pinned upstream `tinyasr` (`8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0`).
+          files: |
+            dist/Langdi-${{ steps.meta.outputs.version }}-arm64.app.zip
+            dist/Langdi-${{ steps.meta.outputs.version }}-arm64.dmg
+            dist/checksums.txt

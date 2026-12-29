@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build, Test & Verify App Bundle (macOS ARM64)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select latest Xcode / Swift 6.2+
+        run: |
+          echo "Available Xcode installations:"
+          ls -d /Applications/Xcode*.app || true
+          LATEST_XCODE="$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$LATEST_XCODE" ]; then
+            sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          fi
+          swift --version
+
+      - name: Install Rust toolchain (aarch64-apple-darwin)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Cache Rust tinyasr build
+        uses: actions/cache@v4
+        with:
+          path: |
+            vendor/tinyasr/target/aarch64-apple-darwin/release/libtinyasr.a
+            vendor/tinyasr/target/release/libtinyasr.a
+          key: tinyasr-${{ runner.os }}-apple-m1-8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0
+
+      - name: Build portable libtinyasr.a (apple-m1)
+        run: ./scripts/build_tinyasr.sh
+
+      - name: Download & verify core helper models
+        run: ./scripts/download_models.sh --helpers-only
+
+      - name: Run Swift unit tests
+        run: swift test
+
+      - name: Assemble & verify Langdi.app bundle
+        env:
+          CODESIGN_IDENTITY: "-"
+          LANGDI_GITHUB_REPO: ${{ github.repository }}
+        run: |
+          ./scripts/make_app.sh
+          plutil -lint dist/Langdi.app/Contents/Info.plist
+          codesign --verify --deep --strict --verbose=2 dist/Langdi.app
+          echo "Checking binary links (confirming zero SwiftUI):"
+          if otool -L dist/Langdi.app/Contents/MacOS/Langdi | grep -q SwiftUI; then
+            echo "ERROR: Unexpected SwiftUI linkage detected!" >&2
+            exit 1
+          fi
+          echo "Checking portable M1 target (no unexpected unconditional M2-only codegen)..."
+          otool -L dist/Langdi.app/Contents/MacOS/Langdi

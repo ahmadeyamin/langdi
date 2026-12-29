@@ -1,0 +1,32 @@
+# macOS / Finder
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# SwiftPM & Xcode
+.build/
+.swiftpm/
+*.xcodeproj
+*.xcworkspace
+DerivedData/
+xcuserdata/
+
+# Build & release artifacts
+dist/
+*.dmg
+*.zip
+*.pkg
+checksums.txt
+
+# Downloaded ASR & helper models (fetched via scripts/download_models.sh)
+models/
+
+# Vendored tinyasr (cloned & built reproducibly via scripts/build_tinyasr.sh)
+vendor/tinyasr/
+
+# Local editor / env files
+.env
+.env.local
+.vscode/
+.idea/

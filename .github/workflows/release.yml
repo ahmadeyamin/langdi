@@ -65,12 +65,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
 
       - name: Import Developer ID certificate (if configured)
-        if: ${{ steps.meta.outputs.skip_publish != 'true' && secrets.MACOS_CERTIFICATE_P12 != '' && secrets.MACOS_CERTIFICATE_PASSWORD != '' }}
+        if: ${{ steps.meta.outputs.skip_publish != 'true' }}
         env:
           P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12 }}
           P12_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
           KEYCHAIN_PASSWORD: ${{ secrets.MACOS_KEYCHAIN_PASSWORD || 'ci-temp-keychain' }}
         run: |
+          if [ -z "${P12_BASE64:-}" ] || [ -z "${P12_PASSWORD:-}" ]; then
+            echo "No Developer ID certificate configured; skipping import."
+            exit 0
+          fi
           KEYCHAIN_PATH="$RUNNER_TEMP/langdi-signing.keychain-db"
           P12_PATH="$RUNNER_TEMP/cert.p12"
           printf '%s' "$P12_BASE64" | base64 --decode > "$P12_PATH"
